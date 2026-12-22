@@ -1,0 +1,33 @@
+# Bits mis à 1 par le flux standard et non décrits par la base Trellis (tuile, genre, bit).
+# PICB0/PICB1 et PVT_COUNT2 : gabarit de la puce ; PICL1 : réglage de banque.
+# Liste relevée sur les exemples, relue ; tout autre bit inexpliqué est refusé.
+CIB_R10C3:PVT_COUNT2 unknown F11B0 1
+CIB_R10C3:PVT_COUNT2 unknown F13B0 1
+CIB_R10C3:PVT_COUNT2 unknown F2B0 1
+CIB_R10C3:PVT_COUNT2 unknown F3B0 1
+CIB_R10C3:PVT_COUNT2 unknown F5B0 1
+MIB_R48C0:PICL1 unknown F3B3 1
+MIB_R95C101:PICB0 unknown F0B1 1
+MIB_R95C102:PICB1 unknown F0B1 1
+MIB_R95C103:PICB0 unknown F0B1 1
+MIB_R95C104:PICB1 unknown F0B1 1
+MIB_R95C105:PICB0 unknown F0B1 1
+MIB_R95C106:PICB1 unknown F0B1 1
+MIB_R95C107:PICB0 unknown F0B1 1
+MIB_R95C108:PICB1 unknown F0B1 1
+MIB_R95C110:PICB0 unknown F0B1 1
+MIB_R95C111:PICB1 unknown F0B1 1
+MIB_R95C112:PICB0 unknown F0B1 1
+MIB_R95C113:PICB1 unknown F0B1 1
+MIB_R95C114:PICB0 unknown F0B1 1
+MIB_R95C115:PICB1 unknown F0B1 1
+MIB_R95C116:PICB0 unknown F0B1 1
+MIB_R95C117:PICB1 unknown F0B1 1
+MIB_R95C119:PICB0 unknown F0B1 1
+MIB_R95C120:PICB1 unknown F0B1 1
+MIB_R95C121:PICB0 unknown F0B1 1
+MIB_R95C122:PICB1 unknown F0B1 1
+MIB_R95C96:PICB0 unknown F0B1 1
+MIB_R95C97:PICB1 unknown F0B1 1
+MIB_R95C98:PICB0 unknown F0B1 1
+MIB_R95C99:PICB1 unknown F0B1 1
