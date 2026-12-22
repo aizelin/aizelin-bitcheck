@@ -122,6 +122,10 @@ class Fabric:
                 if len(srcs) == 1:
                     self._static(t, sink, srcs[0])
         self.empty = empty
+        self.covered = [0] * dev.num_frames     # bits de chaque trame appartenant à une tuile
+        for t in dev.tiles:
+            for f in range(t.start_frame, t.start_frame + t.frames):
+                self.covered[f] |= ((1 << t.rows) - 1) << t.start_bit
         for k in list(self.static):          # les tampons d'horloge DCC sont transparents
             if k[0] == "G" and k[1].startswith("G_CLKI_") and "DCC" in k[1]:
                 self.static[("G", k[1].replace("G_CLKI_", "G_CLKO_"))] = k
@@ -769,12 +773,8 @@ class Checker:
         """Réglage sans effet sur les points observés (logique morte, antenne)."""
         if t.type == "PLC2":
             if kind != "arc" and name.startswith("SLICE"):
-                if re.match(r"^SLICE[A-D]\.(K[01]\.INIT|[A-D][01]MUX)$", name):
-                    return True              # table ou entrée de LUT jamais lue : sans consommateur
-                if ".CCU2." in name:         # sans effet hors du mode retenue
-                    d = self.fab.decoded[t]
-                    if "CCU2" not in d.enums["SLICE%s.MODE" % name[5]][0]:
-                        return True
+                if re.match(r"^SLICE[A-D]\.(K[01]\.INIT|[A-D][01]MUX|CCU2\.INJECT1_[01])$", name):
+                    return True              # table, entrée ou moitié jamais évaluée : sans consommateur
                 return (t.x, t.y, name[5]) not in self.live
             # choix de la sortie F/OFX d'une tranche dont le fil F n'est lu par personne
             return kind == "arc" and re.match(r"^F[0-7]$", name) is not None
@@ -811,12 +811,8 @@ class Checker:
                     yield from self.allowed((t.name, kind, name, val))
             for f, b in sorted(d.unknown):
                 yield from self.allowed((t.name, "unknown", "F%dB%d" % (f, b), "1"))
-        claimed = {}
-        for t in self.fab.dev.tiles:
-            for f in range(t.start_frame, t.start_frame + t.frames):
-                claimed[f] = claimed.get(f, 0) | (((1 << t.rows) - 1) << t.start_bit)
         for f, v in enumerate(self.fab.frames):
-            stray = v & ~claimed.get(f, 0)
+            stray = v & ~self.fab.covered[f]
             if stray:
                 yield ("hors-tuile", "trame", str(f), hex(stray))
 
