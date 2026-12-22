@@ -1,0 +1,12 @@
+__pycache__/
+*.bit
+*.config
+CLAUDE.md
+AGENTS.md
+NOTES*
+REPRISE*
+PASSATION*
+DECISIONS*
+briefs*
+PROMPT-REPRISE*
+PROJETS-*
