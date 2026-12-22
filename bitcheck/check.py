@@ -237,7 +237,27 @@ class Checker:
                     if name in tt.words:
                         return {self.fab.empty[t.type].words[name][0]}
             return {default}
+        if kind == "enum":
+            return self._whole(x, y, name, {default} if eff is None else eff, inside)
         return eff
+
+    def _whole(self, x, y, name, values, inside):
+        """Réglage réparti sur plusieurs tuiles : ne garde que les valeurs dont tous les bits
+        à 1 sont présents dans chaque tuile qui les décrit. Les bits attendus à 0 ne sont pas
+        exigés : la base en partage avec d'autres réglages (EBR2.MODE et EBR2.WEAMUX)."""
+        parts = []
+        for t in inside or self.tiles(x, y):
+            table = self.fab.dev.tile_type(t.type).enums
+            if name in table:
+                parts.append((self.fab.dev.tile_bits(t, self.fab.frames), table[name][1]))
+        if len(parts) < 2:
+            return values
+        keep = {v for v in values
+                if all((f, b) in bits for bits, opts in parts
+                       for n, g in opts if n == v for f, b, inv in g if not inv)}
+        if not keep:
+            raise Reject("réglage %s incohérent entre ses tuiles (X%d Y%d)" % (name, x, y))
+        return keep
 
     def expect(self, x, y, name, wanted, what, inside=None):
         eff = self.setting(x, y, "enum", name, inside)
