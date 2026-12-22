@@ -24,5 +24,6 @@ PY
     echo "ÉCHEC : netlist fausse acceptée" >&2; exit 1
   fi
   echo "netlist modifiée : refusée"
-  python3 tests/mutate.py "$o/$n.z.bit" "$o/$n.json" "$o/$n.routed.json" examples/board.lpf --count 300
+  python3 tests/negatifs.py "$o/$n.z.bit" "$o/$n.json" "$o/$n.routed.json" examples/board.lpf
+  python3 tests/mutate.py "$o/$n.z.bit" "$o/$n.json" "$o/$n.routed.json" examples/board.lpf --count "${MUTANTS:-300}"
 done

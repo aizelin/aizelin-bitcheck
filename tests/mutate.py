@@ -7,6 +7,7 @@ Usage : mutate.py <arguments de bitcheck> [--count N] [--seed S]
 import collections
 import os
 import random
+import re
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -29,6 +30,43 @@ def main():
 
     def tiles_of(f, b):
         return [t for t in owners[f] if t.start_bit <= b < t.start_bit + t.rows]
+
+    used = set(ck.used)                              # réglages lus par la vérification de référence
+    holders = collections.defaultdict(list)          # bit -> réglages qui le portent
+    for t, d in fab.decoded.items():
+        items = [("arc", sink, ones) for sink, _src, ones in d.arcs]
+        items += [(k, n, v[1]) for k, tab in (("enum", d.enums), ("word", d.words)) for n, v in tab.items()]
+        for kind, name, ones in items:
+            for f, b in ones:
+                holders[t.start_frame + f, t.start_bit + b].append((t, kind, name))
+
+    def reason(f, b):
+        """Pourquoi un bit à 1 peut être effacé sans refus."""
+        held = holders.get((f, b))
+        if not held:
+            return "bit fixe du gabarit (non décrit par la base)"
+        live = [h for h in held if (h[0].name, h[1], h[2]) in used]
+        if not live:
+            return "réglage jamais lu : logique morte, attache ou broche inutilisée"
+        t, kind, name = live[0]
+        if name.endswith(".INIT"):
+            return "case de table de LUT inatteignable (entrée constante)"
+        return "réglage lu, variante sans effet : %s %s %s" % (t.type, kind, name)
+
+    def added(f, b):
+        """Quel réglage un bit mis à 1 crée-t-il (pour les mutants acceptés) ?"""
+        fab.frames[f] ^= 1 << b
+        out = []
+        for t in tiles_of(f, b):
+            fab.redecode(t)
+            d, pos = fab.decoded[t], (f - t.start_frame, b - t.start_bit)
+            out += ["arc " + sink for sink, _s, ones in d.arcs if pos in ones]
+            out += [n for tab in (d.enums, d.words) for n, v in tab.items() if pos in v[1]]
+        fab.frames[f] ^= 1 << b
+        for t in tiles_of(f, b):
+            fab.redecode(t)
+        kind = re.sub(r"\d+", "#", re.sub(r"SLICE[A-D]", "SLICEx", out[0])) if out else "bit sans réglage"
+        return "réglage créé mais sans consommateur : " + kind
 
     def trial(flips):
         for f, b in flips:
@@ -62,9 +100,13 @@ def main():
                  ("bit à 0 mis à 1, tuile occupée", inside),
                  ("bit quelconque de la puce", anywhere))
     for label, bits in campaigns:
-        missed = collections.Counter()
+        missed, why = collections.Counter(), collections.Counter()
         for f, b in bits:
             if not trial([(f, b)]):
+                if fab.frames[f] >> b & 1:
+                    why[reason(f, b)] += 1
+                else:
+                    why[added(f, b)] += 1
                 for t in tiles_of(f, b)[:1]:
                     missed[t.type] += 1
                 if not tiles_of(f, b):
@@ -73,6 +115,8 @@ def main():
         print("%-32s : %4d/%4d détectés (%.1f %%) ; acceptés par type de tuile : %s"
               % (label, len(bits) - n, len(bits), 100.0 * (len(bits) - n) / len(bits),
                  dict(missed.most_common(5))))
+        for text, count in why.most_common(8):
+            print("      %4d  %s" % (count, text))
     # contenu des mémoires
     if ck.ebr_data:
         total = hit = 0
