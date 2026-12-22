@@ -6,7 +6,7 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 work=${1:-$HOME/bitcheck-work}
 cd "$root"
-for n in counter mem; do
+for n in counter mem dsp; do
   o=$work/$n
   bash examples/build.sh $n "$o" >"$work.build.log" 2>&1
   echo "== $n"

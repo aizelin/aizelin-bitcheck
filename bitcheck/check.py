@@ -31,6 +31,29 @@ RAMW_OUT = {"WADO0C": "D4", "WADO1C": "B4", "WADO2C": "C4", "WADO3C": "A4",
             "WDO0C": "C5", "WDO1C": "A5", "WDO2C": "D5", "WDO3C": "B5"}
 
 
+# MULT18X18D combinatoire : les tuiles DSP d'un bloc utilisé doivent porter exactement les
+# bits de ces réglages pour chaque multiplieur placé, et aucun autre (hors routage lu).
+MULT_CONFIG = {
+    "MODE": "MULT18X18D",
+    # registres internes contournés ; sans ces bits les entrées seraient registrées sur CLK3
+    "REG_INPUTA_CLK": "NONE", "REG_INPUTB_CLK": "NONE", "REG_INPUTC_CLK": "NONE",
+    "REG_PIPELINE_CLK": "NONE", "REG_OUTPUT_CLK": "NONE",
+    "SOURCEB_MODE": "B_SHIFT",                # SOURCEB à 0 choisit le port B
+    "CIBOUT_BYP": "ON",                       # produit sorti vers la logique
+    # choix de CE et RST de registres contournés : sans effet, mais admis seulement tels
+    # que les écrit le paqueteur
+    "REG_INPUTA_CE": "CE0", "REG_INPUTB_CE": "CE0", "REG_PIPELINE_CE": "CE0",
+    "REG_INPUTA_RST": "RST0", "REG_INPUTB_RST": "RST0", "REG_PIPELINE_RST": "RST0",
+    "REG_OUTPUT_RST": "RST0",
+    "CE0MUX": "CE0", "CE1MUX": "CE1", "CE2MUX": "CE2", "CE3MUX": "CE3",
+    "RST0MUX": "RST0", "RST1MUX": "RST1", "RST2MUX": "RST2", "RST3MUX": "RST3",
+}
+DSP_TILE = re.compile(r"^MIB2?_DSP\d$")
+# Sorties d'un bloc DSP : la base décrit sur les mêmes fils le produit d'un multiplieur 18x18,
+# celui d'un 9x9 et la sortie de l'ALU54. Seul le premier est câblé ici (CIBOUT_BYP).
+DSP_OTHER_SOURCE = re.compile(r"(_MULT9|_ALU(24|54)|(^|_)J[PR]\d+)$")
+
+
 class Reject(Exception):
     pass
 
@@ -116,8 +139,11 @@ class Fabric:
             tt = dev.tile_type(t.type)
             if t.type not in empty:
                 empty[t.type] = Decoded(tt, set())
+            dsp = DSP_TILE.match(t.type)
             for sink, src in tt.fixed:
-                self._static(t, sink, src)
+                # *_CIBTEST : chemins de test des tuiles d'interface, jamais une source
+                if not (src.endswith("_CIBTEST") or dsp and DSP_OTHER_SOURCE.search(src)):
+                    self._static(t, sink, src)
             for sink, srcs, _ in empty[t.type].arcs:
                 if len(srcs) == 1:
                     self._static(t, sink, srcs[0])
@@ -432,6 +458,7 @@ class Checker:
         self.used, self.memo, self.outputs, self.taken, self.defs = set(), {}, {}, set(), {}
         self.drivers, errors = {}, []
         self.live, self.dead = set(), 0
+        self.dsp = {}                             # tuile DSP -> bits exigés
         for t, d in self.fab.decoded.items():
             for sink, srcs, ones in d.arcs:
                 if not ones:
@@ -454,7 +481,7 @@ class Checker:
                     self.defs[conn["Z"][0]] = ("lazy", "C0", "BLUT", "ALUT", conn)
                 elif kind == "L6MUX21":
                     self.defs[conn["Z"][0]] = ("lazy", "SD", "D0", "D1", conn)
-                elif kind in ("LUT4", "TRELLIS_FF", "CCU2C", "DP16KD", "TRELLIS_DPR16X4"):
+                elif kind in ("LUT4", "TRELLIS_FF", "CCU2C", "DP16KD", "TRELLIS_DPR16X4", "MULT18X18D"):
                     checks.append(getattr(self, "bind_" + kind)(name, c))
                 elif kind != "$scopeinfo":
                     raise Reject("%s : type de cellule non pris en charge %s" % (name, kind))
@@ -734,6 +761,52 @@ class Checker:
                             raise Reject("%s : contenu initial faux (INITVAL_%02X)" % (name, i))
         return check
 
+    def mult_image(self, x, y, z):
+        """Bits que doivent porter les tuiles DSP pour le multiplieur z placé en (x, y)."""
+        if not any(t.type == "MIB_DSP%d" % z for t in self.tiles(x, y)):
+            raise Reject("pas de multiplieur %d en X%d Y%d" % (z, x, y))
+        wanted = {"MULT18_%d.%s" % (z, k): v for k, v in MULT_CONFIG.items()}
+        wanted["DSP_%s.CIBOUT" % ("LEFT" if z < 4 else "RIGHT")] = "ON"
+        image = {}
+        for dx in range(-z, 9 - z):
+            for t in self.tiles(x + dx, y):
+                if not DSP_TILE.match(t.type):
+                    continue
+                enums = self.fab.dev.tile_type(t.type).enums
+                image[t] = {(f, b) for name, value in wanted.items() if name in enums
+                            for option, group in enums[name][1] if option == value
+                            for f, b, inv in group if not inv}
+        return image
+
+    def bind_MULT18X18D(self, name, c):
+        x, y, z = self.site(name, r"MULT18_([0145])")
+        conn = c["connections"]
+        for key, val in c["parameters"].items():
+            if MULT_CONFIG.get(key) != val.strip():
+                raise Reject("%s : paramètre %s = %s non pris en charge" % (name, key, val.strip()))
+        image = self.mult_image(x, y, int(z))
+        for t, bits in image.items():
+            self.dsp.setdefault(t, set()).update(bits)
+        inputs = []
+        for port, bits in conn.items():
+            m = re.match(r"^P(\d+)$", port)
+            if m:
+                self.output(x, y, "JP%s_MULT18" % m[1], bits[0])
+            elif re.match(r"^([ABC]\d+|SIGNED[AB])$", port):
+                inputs.append((port, bits[0]))
+            elif port in ("SOURCEA", "SOURCEB") and bits[0] == "0":
+                inputs.append((port, bits[0]))
+            elif not re.match(r"^(CLK|CE|RST)[0-3]$", port):        # lus par les seuls registres
+                raise Reject("%s : port %s = %s non pris en charge" % (name, port, bits[0]))
+
+        def check():
+            for t, bits in image.items():
+                if bits - self.fab.dev.tile_bits(t, self.fab.frames):
+                    raise Reject("%s : réglage du multiplieur absent de %s" % (name, t.name))
+            for port, bit in inputs:
+                self.need(self.phys(x, y, "J%s_MULT18" % port), bit, "%s broche %s" % (name, port))
+        return check
+
     def bind_ports(self, errors):
         for port, p in self.net["ports"].items():
             for n, bit in enumerate(p["bits"]):
@@ -795,6 +868,10 @@ class Checker:
             if kind != "arc" and name.startswith("SLICE"):
                 if re.match(r"^SLICE[A-D]\.(K[01]\.INIT|[A-D][01]MUX|CCU2\.INJECT1_[01])$", name):
                     return True              # table, entrée ou moitié jamais évaluée : sans consommateur
+                # toute lecture d'une sortie LUT ou retenue lit le mode : mode retenue non lu =
+                # tranche dont seules les bascules servent
+                if name.endswith(".MODE") and val == "CCU2":
+                    return True
                 return (t.x, t.y, name[5]) not in self.live
             # choix de la sortie F/OFX d'une tranche dont le fil F n'est lu par personne
             return kind == "arc" and re.match(r"^F[0-7]$", name) is not None
@@ -809,6 +886,11 @@ class Checker:
     def unexplained(self):
         """Réglages du flux qui n'ont servi à rien, ni inertes, ni du gabarit de base."""
         for t, d in self.fab.decoded.items():
+            if t in self.dsp:            # tuiles DSP d'un bloc utilisé : comparaison bit à bit
+                read = {p for sink, _s, ones in d.arcs if (t.name, "arc", sink) in self.used for p in ones}
+                for f, b in sorted(self.fab.dev.tile_bits(t, self.fab.frames) - self.dsp[t] - read):
+                    yield from self.allowed((t.name, "dsp", "F%dB%d" % (f, b), "1"))
+                continue
             items = []
             for sink, srcs, ones in d.arcs:
                 if ones and (t.name, "arc", sink) not in self.used:

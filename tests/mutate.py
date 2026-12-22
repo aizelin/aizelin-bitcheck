@@ -99,6 +99,18 @@ def main():
     campaigns = (("bit à 1 mis à 0", [rng.choice(ones) for _ in range(args.count)]),
                  ("bit à 0 mis à 1, tuile occupée", inside),
                  ("bit quelconque de la puce", anywhere))
+    if ck.dsp:                                      # tuiles des blocs de multiplieurs utilisés
+        dsp = sorted(ck.dsp, key=lambda t: t.name)
+        set_bits = [(t.start_frame + f, t.start_bit + b) for t in dsp
+                    for f, b in sorted(dev.tile_bits(t, fab.frames))]
+        clear = []
+        while len(clear) < args.count:
+            t = rng.choice(dsp)
+            f, b = t.start_frame + rng.randrange(t.frames), t.start_bit + rng.randrange(t.rows)
+            if not fab.frames[f] >> b & 1:
+                clear.append((f, b))
+        campaigns += (("tuile DSP, bit à 1 mis à 0", rng.sample(set_bits, min(args.count, len(set_bits)))),
+                      ("tuile DSP, bit à 0 mis à 1", clear))
     for label, bits in campaigns:
         missed, why = collections.Counter(), collections.Counter()
         for f, b in bits:
