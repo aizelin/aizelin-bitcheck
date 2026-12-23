@@ -1,5 +1,7 @@
 # Mesures
 
+**Français** · [English](mesures.en.md)
+
 Flot : Yosys 0.33, nextpnr 0.6, ecppack 1.4, puce LFE5UM5G-85F. Commande : `tests/run.sh`.
 
 ## Designs

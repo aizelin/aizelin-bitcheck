@@ -1,48 +1,50 @@
 # aizelin-bitcheck
 
-Contrôleur indépendant d'un flux de configuration ECP5 (LFE5UM5G-85F) : il relit le `.bit`,
-reconstruit le circuit avec la base de données Trellis et le compare à la netlist Yosys.
-Ni `nextpnr`, ni `ecppack`, ni `ecpunpack` ne sont crus. [English](README.en.md)
+[Français](README.fr.md) · **English**
 
-État : **prototype**, validé sur trois petits designs (`examples/`). Pas encore passé sur un
-processeur.
+Independent checker for an ECP5 (LFE5UM5G-85F) configuration bitstream: it parses the `.bit`
+file, rebuilds the circuit from the Trellis database and compares it with the Yosys netlist.
+Neither `nextpnr`, `ecppack` nor `ecpunpack` is trusted.
+
+Status: **prototype**, validated on three small designs (`examples/`). Not yet run on a processor.
 
 ## Usage
 
-    python3 -m bitcheck.check flux.bit netlist.json routed.json broches.lpf [--db <base Trellis>]
-    tests/run.sh        # construit les exemples, vérifie, contrôle négatif, mutations
+    python3 -m bitcheck.check bitstream.bit netlist.json routed.json pins.lpf [--db <Trellis db>]
+    tests/run.sh        # builds the examples, checks them, negative test, mutations
 
-`netlist.json` : `synth_ecp5 -json`. `routed.json` : `nextpnr-ecp5 --write` ; seul le placement
-(cellule -> site) en est lu, et un placement faux ne peut que faire refuser.
-Python 3 sans paquet tiers ; testé avec Yosys 0.33, nextpnr 0.6, Trellis 1.4.
+`netlist.json`: `synth_ecp5 -json`. `routed.json`: `nextpnr-ecp5 --write`; only the placement
+(cell -> site) is read from it, and a wrong placement can only cause a rejection.
+Python 3 with no third-party package; tested with Yosys 0.33, nextpnr 0.6, Trellis 1.4.
 
-## Ce qui est vérifié
-LUT4, retenue (CCU2C), PFUMX/L6MUX21, bascules et leurs signaux de contrôle, RAM distribuée,
-BRAM (réglages, broches, contenu initial), multiplieurs MULT18X18D combinatoires, broches (site, sens, standard), routage et horloge
-globale, absence de court-circuit, CRC et IDCODE. Tout réglage à 1 du flux doit avoir servi,
-être inerte, ou figurer dans `bitcheck/base_um5g85f.txt` (bits que la base ne décrit pas).
+## Checked
+LUT4, carry (CCU2C), PFUMX/L6MUX21, flip-flops and their control signals, distributed RAM,
+block RAM (settings, pins, initial contents), combinational MULT18X18D multipliers, I/O pins (site, direction, standard), routing and
+global clock, no short circuit, CRC and IDCODE when the bitstream carries them. Every set configuration bit must have been used,
+be inert, or be listed in `bitcheck/base_um5g85f.txt` (bits the database does not describe).
 
-## Hypothèses (de confiance)
-- base Trellis, netlist Yosys, code du contrôleur, puce ;
-- une entrée non routée vaut 1 ; une attache « 0 » sur un fil CLK ou LSR est vue comme 1 ;
-  le bit d'adresse écrit p d'une RAM distribuée va à l'entrée D, B, C, A de la LUT.
-  Les deux dernières sont déduites des flux produits, pas d'une documentation ;
-- réglages inertes : tables et entrées de LUT jamais lues, tranches sans consommateur,
-  sortie F non lue, attache d'une entrée de bloc non lue, horloge diffusée vers un quadrant vide.
+## Trusted assumptions
+- Trellis database, Yosys netlist, checker code, the device;
+- an unrouted input reads 1; a "0" tie on a CLK or LSR wire is seen as 1; distributed RAM write
+  address bit p drives LUT input D, B, C, A. The last two are inferred from the bitstreams the
+  flow produces, not from documentation;
+- inert settings: LUT tables and inputs never read, slices with no consumer, unread F output,
+  tie-off of an unread hard-block input, clock spread to an empty quadrant.
 
-## Limites
-- DSP : seul `MULT18X18D` combinatoire est pris en charge ;
-- non pris en charge (refus) : PLL, IOLOGIC, SERDES, broches bidirectionnelles ;
-- ni temps, ni électrique ; registre de contrôle et USERCODE non vérifiés ;
-- l'égalité netlist = Verilog n'est pas traitée ;
-- un fil à la fois muxé et câblé par défaut depuis une autre tuile n'est pas signalé.
+## Limits
+- a bitstream with no IDCODE command or no CRC check is not rejected for that reason;
+- DSP: only the combinational `MULT18X18D` is supported;
+- not supported (rejected): PLL, IOLOGIC, SERDES, bidirectional pins;
+- no timing, no electrical checks; control register and USERCODE not checked;
+- netlist = Verilog is out of scope;
+- a wire both multiplexed and default-connected from another tile is not reported.
 
-## Mesures
-Voir [docs/mesures.md](docs/mesures.md).
+## Measurements
+See [docs/mesures.en.md](docs/mesures.en.md).
 
 ## Sources
-Formats d'après le projet Trellis (prjtrellis, ISC) ; aucun code tiers n'est copié. La base de
-données (prjtrellis-db, CC0) n'est pas incluse : elle vient de l'installation locale.
+Formats follow the Trellis project (prjtrellis, ISC); no third-party code is copied. The
+database (prjtrellis-db, CC0) is not included: it comes from the local installation.
 
-## Licence
-[Apache License 2.0](LICENSE) : usage libre, y compris commercial ; licence de brevets incluse.
+## License
+[Apache License 2.0](LICENSE): free use, commercial included; patent grant included.
