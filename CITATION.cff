@@ -1,0 +1,14 @@
+cff-version: 1.2.0
+message: "If you use this work, please cite it using the metadata from this file."
+type: software
+title: "aizelin-bitcheck"
+abstract: "Prototype checker comparing an ECP5 FPGA bitstream with its netlist."
+authors:
+  - name: "The Aizelin authors"
+license: Apache-2.0
+repository-code: "https://github.com/aizelin/aizelin-bitcheck"
+keywords:
+  - FPGA
+  - ECP5
+  - bitstream
+  - equivalence checking
