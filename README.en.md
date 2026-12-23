@@ -41,3 +41,6 @@ See [docs/mesures.md](docs/mesures.md) (French).
 ## Sources
 Formats follow the Trellis project (prjtrellis, ISC); no third-party code is copied. The
 database (prjtrellis-db, CC0) is not included: it comes from the local installation.
+
+## License
+[Apache License 2.0](LICENSE): free use, commercial included; patent grant included.
