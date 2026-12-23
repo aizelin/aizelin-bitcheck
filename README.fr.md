@@ -32,19 +32,9 @@ Un contrôleur indépendant relit un flux ECP5, reconstruit le circuit et le com
 
 ## Principe
 
-```mermaid
-flowchart LR
-  V[Verilog] --> Y[Yosys]
-  Y --> N[Netlist JSON]
-  N --> P[nextpnr, ecppack<br/>non crus]
-  P --> F[Flux .bit]
-  P -. placement seul .-> C
-  F --> C[bitcheck<br/>relit et reconstruit le circuit]
-  D[Base Trellis] --> C
-  N --> C
-  C --> A[ACCEPTÉ]
-  C --> R[refusé]
-```
+<p align="center">
+  <img alt="Yosys produit une netlist, nextpnr et ecppack, non fiables, produisent le fichier .bit ; bitcheck décode ce fichier avec la base Trellis, reconstruit le circuit et l'accepte ou le rejette face à la netlist" src="docs/img/how-it-works.fr.svg" width="640">
+</p>
 
 Seul le placement (cellule -> site) est pris à `nextpnr`, et un placement faux ne peut que faire refuser.
 

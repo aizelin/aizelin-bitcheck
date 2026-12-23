@@ -32,19 +32,9 @@ An independent checker reads an ECP5 bitstream back, rebuilds the circuit and co
 
 ## How it works
 
-```mermaid
-flowchart LR
-  V[Verilog] --> Y[Yosys]
-  Y --> N[JSON netlist]
-  N --> P[nextpnr, ecppack<br/>not trusted]
-  P --> F[.bit bitstream]
-  P -. placement only .-> C
-  F --> C[bitcheck<br/>reads back and rebuilds the circuit]
-  D[Trellis database] --> C
-  N --> C
-  C --> A[accepted]
-  C --> R[rejected]
-```
+<p align="center">
+  <img alt="Yosys produces a netlist, nextpnr and ecppack, which are not trusted, produce the .bit file; bitcheck decodes that file with the Trellis database, rebuilds the circuit and accepts or rejects it against the netlist" src="docs/img/how-it-works.en.svg" width="640">
+</p>
 
 Only the placement (cell -> site) is taken from `nextpnr`, and a wrong placement can only cause a rejection.
 
