@@ -4,7 +4,7 @@ Independent checker for an ECP5 (LFE5UM5G-85F) configuration bitstream: it parse
 file, rebuilds the circuit from the Trellis database and compares it with the Yosys netlist.
 Neither `nextpnr`, `ecppack` nor `ecpunpack` is trusted. [Français](README.md)
 
-Status: **prototype**, validated on two small designs (`examples/`). Not yet run on a processor.
+Status: **prototype**, validated on three small designs (`examples/`). Not yet run on a processor.
 
 ## Usage
 
@@ -17,7 +17,7 @@ Python 3 with no third-party package; tested with Yosys 0.33, nextpnr 0.6, Trell
 
 ## Checked
 LUT4, carry (CCU2C), PFUMX/L6MUX21, flip-flops and their control signals, distributed RAM,
-block RAM (settings, pins, initial contents), I/O pins (site, direction, standard), routing and
+block RAM (settings, pins, initial contents), combinational MULT18X18D multipliers, I/O pins (site, direction, standard), routing and
 global clock, no short circuit, CRC and IDCODE. Every set configuration bit must have been used,
 be inert, or be listed in `bitcheck/base_um5g85f.txt` (bits the database does not describe).
 
@@ -30,7 +30,8 @@ be inert, or be listed in `bitcheck/base_um5g85f.txt` (bits the database does no
   tie-off of an unread hard-block input, clock spread to an empty quadrant.
 
 ## Limits
-- not supported (rejected): DSP, PLL, IOLOGIC, SERDES, bidirectional pins;
+- DSP: only the combinational `MULT18X18D` is supported;
+- not supported (rejected): PLL, IOLOGIC, SERDES, bidirectional pins;
 - no timing, no electrical checks; control register and USERCODE not checked;
 - netlist = Verilog is out of scope;
 - a wire both multiplexed and default-connected from another tile is not reported.

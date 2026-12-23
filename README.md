@@ -4,7 +4,7 @@ Contrôleur indépendant d'un flux de configuration ECP5 (LFE5UM5G-85F) : il rel
 reconstruit le circuit avec la base de données Trellis et le compare à la netlist Yosys.
 Ni `nextpnr`, ni `ecppack`, ni `ecpunpack` ne sont crus. [English](README.en.md)
 
-État : **prototype**, validé sur deux petits designs (`examples/`). Pas encore passé sur un
+État : **prototype**, validé sur trois petits designs (`examples/`). Pas encore passé sur un
 processeur.
 
 ## Usage
@@ -18,7 +18,7 @@ Python 3 sans paquet tiers ; testé avec Yosys 0.33, nextpnr 0.6, Trellis 1.4.
 
 ## Ce qui est vérifié
 LUT4, retenue (CCU2C), PFUMX/L6MUX21, bascules et leurs signaux de contrôle, RAM distribuée,
-BRAM (réglages, broches, contenu initial), broches (site, sens, standard), routage et horloge
+BRAM (réglages, broches, contenu initial), multiplieurs MULT18X18D combinatoires, broches (site, sens, standard), routage et horloge
 globale, absence de court-circuit, CRC et IDCODE. Tout réglage à 1 du flux doit avoir servi,
 être inerte, ou figurer dans `bitcheck/base_um5g85f.txt` (bits que la base ne décrit pas).
 
@@ -31,7 +31,8 @@ globale, absence de court-circuit, CRC et IDCODE. Tout réglage à 1 du flux doi
   sortie F non lue, attache d'une entrée de bloc non lue, horloge diffusée vers un quadrant vide.
 
 ## Limites
-- non pris en charge (refus) : DSP, PLL, IOLOGIC, SERDES, broches bidirectionnelles ;
+- DSP : seul `MULT18X18D` combinatoire est pris en charge ;
+- non pris en charge (refus) : PLL, IOLOGIC, SERDES, broches bidirectionnelles ;
 - ni temps, ni électrique ; registre de contrôle et USERCODE non vérifiés ;
 - l'égalité netlist = Verilog n'est pas traitée ;
 - un fil à la fois muxé et câblé par défaut depuis une autre tuile n'est pas signalé.
