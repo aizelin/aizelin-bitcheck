@@ -1,12 +1,11 @@
 # Bits mis à 1 par le flux standard et non décrits par la base Trellis (tuile, genre, bit).
-# PICB0/PICB1 et PVT_COUNT2 : gabarit de la puce ; PICL1 : réglage de banque.
+# PICB0/PICB1 et PVT_COUNT2 : gabarit de la puce.
 # Liste relevée sur les exemples, relue ; tout autre bit inexpliqué est refusé.
 CIB_R10C3:PVT_COUNT2 unknown F11B0 1
 CIB_R10C3:PVT_COUNT2 unknown F13B0 1
 CIB_R10C3:PVT_COUNT2 unknown F2B0 1
 CIB_R10C3:PVT_COUNT2 unknown F3B0 1
 CIB_R10C3:PVT_COUNT2 unknown F5B0 1
-MIB_R48C0:PICL1 unknown F3B3 1
 MIB_R95C101:PICB0 unknown F0B1 1
 MIB_R95C102:PICB1 unknown F0B1 1
 MIB_R95C103:PICB0 unknown F0B1 1

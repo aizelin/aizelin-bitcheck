@@ -22,6 +22,10 @@ from .trellis import DEFAULT_DB, Decoded, Device
 SLICES = "ABCD"
 PIO_ATTRS = {"CLAMP": {"ON"}, "DRIVE": {"8"}, "OPENDRAIN": {"OFF"}, "HYSTERESIS": {"ON"},
              "PULLMODE": {"NONE"}, "SLEWRATE": {"SLOW"}}
+# tension de banque qu'impose le standard d'une sortie ; tout autre standard de sortie est refusé.
+# Dans la base, 1V2 et 1V5 ont le codage « aucune tension », tout à zéro (hors banque 8 : NONE diffère)
+BANK_VCCIO = {"LVCMOS33": "3V3", "LVTTL33": "3V3", "LVCMOS25": "2V5", "LVCMOS18": "1V8",
+              "LVCMOS15": "1V5", "LVCMOS12": "1V2"}
 # bit d'adresse écrit p -> bit d'index de la LUT (câblage du bloc RAMW : D, B, C, A)
 HW_WAD = (3, 1, 2, 0)
 UNDRIVEN_INPUT = re.compile(r"^([A-DM][0-7](_SLICE)?|CE[0-3](_SLICE)?|J([A-D]|CE|CLK|LSR)[0-7]|PADD[OT][A-D]_PIO)$")
@@ -54,8 +58,51 @@ DSP_TILE = re.compile(r"^MIB2?_DSP\d$")
 DSP_OTHER_SOURCE = re.compile(r"(_MULT9|_ALU(24|54)|(^|_)J[PR]\d+)$")
 
 
+def _ports(*groups):
+    """("A", 2) donne A0 et A1 ; "Z" reste Z."""
+    return {n for g in groups for n in ([g] if isinstance(g, str) else [g[0] + str(i) for i in range(g[1])])}
+
+
+# broches d'un DP16KD que précède un multiplexeur (paramètre <broche>MUX de la netlist)
+DP_MUXED = ("CLKA", "CLKB", "CEA", "CEB", "OCEA", "OCEB", "WEA", "WEB", "RSTA", "RSTB",
+            "CSA0", "CSA1", "CSA2", "CSB0", "CSB1", "CSB2")
+DP_COMPARED = ("DATA_WIDTH_A", "DATA_WIDTH_B", "WRITEMODE_A", "WRITEMODE_B", "REGMODE_A",
+               "REGMODE_B", "RESETMODE", "ASYNC_RESET_RELEASE", "GSR", "CSDECODE_A", "CSDECODE_B")
+# Paramètres (avec les valeurs admises, None : comparée au flux) et ports que la vérification
+# traite, par type de cellule ; tout autre est refusé. MULT18X18D : voir bind_MULT18X18D.
+CELLS = {
+    "LUT4": ({"INIT": None}, _ports("A", "B", "C", "D", "Z")),
+    "PFUMX": ({}, _ports("ALUT", "BLUT", "C0", "Z")),
+    "L6MUX21": ({}, _ports("D0", "D1", "SD", "Z")),
+    "CCU2C": ({"INIT0": None, "INIT1": None, "INJECT1_0": {"YES", "NO"}, "INJECT1_1": {"YES", "NO"}},
+              _ports(("S", 2), "CIN", "COUT", *(p + h for p in "ABCD" for h in "01"))),
+    # M n'est lu qu'en LSRMODE=PRLD, refusé ; en LSRMODE=LSR il est sans effet
+    "TRELLIS_FF": ({"GSR": None, "REGSET": None, "SRMODE": None, "LSRMODE": {"LSR"},
+                    "CLKMUX": {"CLK", "INV"}, "LSRMUX": {"LSR", "INV"}, "CEMUX": {"CE", "INV", "0", "1"}},
+                   _ports("CLK", "DI", "LSR", "CE", "M", "Q")),
+    "TRELLIS_DPR16X4": ({"INITVAL": None, "WCKMUX": {"WCK", "INV"}, "WREMUX": {"WRE", "INV"}},
+                        _ports("DI", "WAD", "WRE", "WCK", "RAD", "DO")),
+    "DP16KD": (dict({k: None for k in DP_COMPARED}, INIT_DATA={"STATIC"},
+                    **{"INITVAL_%02X" % i: None for i in range(64)},
+                    **{p + "MUX": {p, "INV", "0", "1"} for p in DP_MUXED}),
+               _ports(*DP_MUXED, ("ADA", 14), ("ADB", 14), ("DIA", 18), ("DIB", 18),
+                      ("DOA", 18), ("DOB", 18))),
+}
+
+
 class Reject(Exception):
     pass
+
+
+def closed(name, cell):
+    """Refuse tout paramètre ou port que la vérification de ce type de cellule ne traite pas."""
+    params, ports = CELLS[cell["type"]]
+    for key, val in cell.get("parameters", {}).items():
+        if key not in params or params[key] is not None and val.strip() not in params[key]:
+            raise Reject("%s : paramètre %s = %s non pris en charge" % (name, key, val.strip()))
+    for port in cell["connections"]:
+        if port not in ports:
+            raise Reject("%s : port %s non pris en charge" % (name, port))
 
 
 # ---------------------------------------------------------------- expressions
@@ -227,6 +274,7 @@ class Checker:
         self.place = placement
         self.pins, self.iotypes = pins, iotypes
         self.iodb = iodb["packages"][package]
+        self.banks = {(p["row"], p["col"], p["pio"]): p["bank"] for p in iodb.get("pio_metadata", ())}
 
     # -------- réglages
     def tiles(self, x, y):
@@ -236,36 +284,56 @@ class Checker:
         """Valeur effective d'un réglage à la position (x, y) ; le marque comme utilisé."""
         if name.startswith("SLICE"):
             self.live.add((x, y, name[5]))
-        eff, default, found = None, None, False
+        if kind == "word":
+            return self._word(x, y, name, inside)
+        eff, defaults, idle = None, set(), None
         for t in inside or self.tiles(x, y):
             tt = self.fab.dev.tile_type(t.type)
-            table = tt.enums if kind == "enum" else tt.words
-            if name not in table:
+            if name not in tt.enums:
                 continue
-            found = True
-            default = table[name][0]
+            defaults.add(tt.enums[name][0])
             d = self.fab.decoded.get(t)
+            names = (d or self.fab.empty[t.type]).enums[name][0]
+            idle = names if idle is None else idle & names
             if d is None:
                 continue
-            table = d.enums if kind == "enum" else d.words
-            val, ones = table[name]
+            val, ones = d.enums[name]
             if not ones:
                 continue
             self.used.add((t.name, kind, name))
-            val = set(val) if kind == "enum" else {val}
-            eff = val if eff is None else eff & val
-        if not found:
+            eff = set(val) if eff is None else eff & set(val)
+        if not defaults:
             return None
-        if eff is None:
-            if kind == "word":
-                for t in inside or self.tiles(x, y):
-                    tt = self.fab.dev.tile_type(t.type)
-                    if name in tt.words:
-                        return {self.fab.empty[t.type].words[name][0]}
-            return {default}
-        if kind == "enum":
-            return self._whole(x, y, name, {default} if eff is None else eff, inside)
-        return eff
+        if eff is not None:
+            return self._whole(x, y, name, eff, inside)
+        if len(defaults) == 1:
+            return defaults
+        # Aucun bit à 1, et des tuiles dont les défauts diffèrent : le défaut d'une tuile n'est
+        # que l'option de même codage nul dans cette tuile (EBR1.DP16KD.WRITEMODE_A). Seule
+        # compte l'option compatible avec toutes les tuiles.
+        if not idle:
+            raise Reject("réglage %s incohérent entre ses tuiles (X%d Y%d)" % (name, x, y))
+        return set(idle)
+
+    def _word(self, x, y, name, inside):
+        """Mot réparti sur plusieurs tuiles : chacune en décrit une partie des bits. Deux tuiles
+        qui décrivent le même bit doivent lui donner la même valeur."""
+        bits, width = {}, None
+        for t in inside or self.tiles(x, y):
+            tt = self.fab.dev.tile_type(t.type)
+            if name not in tt.words:
+                continue
+            d = self.fab.decoded.get(t)
+            val, ones = (d or self.fab.empty[t.type]).words[name]
+            width = max(width or 0, len(val))
+            if ones:
+                self.used.add((t.name, "word", name))
+            for i, group in enumerate(tt.words[name][1]):
+                if group and bits.setdefault(i, val[i]) != val[i]:
+                    raise Reject("réglage %s incohérent entre ses tuiles (X%d Y%d)" % (name, x, y))
+        if width is None:
+            return None
+        return {"".join(bits.get(i, "0") for i in range(width))}
 
     def _whole(self, x, y, name, values, inside):
         """Réglage réparti sur plusieurs tuiles : ne garde que les valeurs dont tous les bits
@@ -307,7 +375,17 @@ class Checker:
             seen.add(wire)
             if arc:
                 self.used.add(arc)
+                self.untied(wire)
             wire = src
+
+    def untied(self, wire):
+        """Un fil d'entrée de bloc routé ne doit pas porter aussi une attache constante : la
+        base ne dit pas laquelle des deux sources l'emporte."""
+        if wire[0] == "W" and wire[3].startswith("J"):
+            eff = self.setting(wire[1], wire[2], "enum", "CIB.%sMUX" % wire[3])
+            if eff is not None and wire[3] not in eff:
+                raise Reject("fil %s routé et attaché à %s (X%d Y%d)" %
+                             (wire[3], "|".join(sorted(map(str, eff))), wire[1], wire[2]))
 
     def phys(self, x, y, name):
         wire = self.fab.wire(x, y, name)
@@ -329,20 +407,9 @@ class Checker:
             m = re.match(r"^F([0-7])_SLICE$", name)
             if m:
                 return self.helper_f(x, y, int(m[1]))
-            m = re.match(r"^F5([A-D])_SLICE$", name)
+            m = re.match(r"^F(5|X)([A-D])_SLICE$", name)
             if m:
-                s = SLICES.index(m[1])
-                if self.mode(x, y, s) == "CCU2":
-                    return self.helper_sum(x, y, 2 * s)
-                return mux(self.m_pin(x, y, 2 * s),
-                           self.phys(x, y, "F%d_SLICE" % (2 * s)), self.phys(x, y, "F%d_SLICE" % (2 * s + 1)))
-            m = re.match(r"^FX([A-D])_SLICE$", name)
-            if m:
-                s = SLICES.index(m[1])
-                if self.mode(x, y, s) == "CCU2":
-                    return self.helper_sum(x, y, 2 * s + 1)
-                return mux(self.m_pin(x, y, 2 * s + 1),
-                           self.phys(x, y, "FXA%s_SLICE" % m[1]), self.phys(x, y, "FXB%s_SLICE" % m[1]))
+                return self.wide_mux(x, y, m[1], m[2])
             if name in FCO:
                 return self.helper_carry(x, y, FCO.index(name))
             m = re.match(r"^(WADO\dC|WDO\dC)_SLICE$", name)
@@ -359,6 +426,14 @@ class Checker:
         return ("v", ("indéfini",) + root)   # sortie d'un bloc non revendiqué, etc.
 
     # -------- logique d'une tranche
+    def wide_mux(self, x, y, kind, letter):
+        """Sortie F5 (PFUMX) ou FX (L6MUX21) d'une tranche ; somme S0 ou S1 en mode retenue."""
+        i = 2 * SLICES.index(letter) + (kind == "X")
+        if self.mode(x, y, i // 2) == "CCU2":
+            return self.helper_sum(x, y, i)
+        a0, a1 = ("F%d" % i, "F%d" % (i + 1)) if kind == "5" else ("FXA" + letter, "FXB" + letter)
+        return mux(self.m_pin(x, y, i), self.phys(x, y, a0 + "_SLICE"), self.phys(x, y, a1 + "_SLICE"))
+
     def lut_pin(self, x, y, s, pin):
         """Entrée de LUT (ex. A4) avec son multiplexeur de constante."""
         eff = self.setting(x, y, "enum", "SLICE%s.%sMUX" % (SLICES[s], pin[0] + str(int(pin[1]) % 2)))
@@ -459,6 +534,7 @@ class Checker:
         self.drivers, errors = {}, []
         self.live, self.dead = set(), 0
         self.dsp = {}                             # tuile DSP -> bits exigés
+        self.pio = {}                             # tuile -> [(cellule de broche, type vérifié)]
         for t, d in self.fab.decoded.items():
             for sink, srcs, ones in d.arcs:
                 if not ones:
@@ -477,6 +553,8 @@ class Checker:
         for name, c in cells.items():
             kind, conn = c["type"], c["connections"]
             try:
+                if kind in CELLS:
+                    closed(name, c)
                 if kind == "PFUMX":
                     self.defs[conn["Z"][0]] = ("lazy", "C0", "BLUT", "ALUT", conn)
                 elif kind == "L6MUX21":
@@ -487,6 +565,10 @@ class Checker:
                     raise Reject("%s : type de cellule non pris en charge %s" % (name, kind))
             except Reject as e:
                 errors.append(str(e))
+        try:
+            checks += self.bind_wide_muxes(cells)
+        except Reject as e:
+            errors.append(str(e))
         for bit in list(self.defs):
             self.expand(bit)
         checks += list(self.bind_ports(errors))
@@ -516,6 +598,72 @@ class Checker:
             self.expand(src)
             args.append(self.logical(src))
         self.defs[bit] = mux(*args)
+
+    def bind_wide_muxes(self, cells):
+        """Points de coupure sur les PFUMX et L6MUX21, sans quoi une cascade de multiplexeurs
+        donne des fonctions de centaines de variables. Le site se déduit de celui des cellules
+        qui alimentent le multiplexeur (tables de la même tranche, puis chemin de FXA et FXB dans le flux).
+        Il n'est pas cru : la vérification rendue compare le multiplexeur du flux à la cellule.
+        Un multiplexeur sans site déduit reste développé dans la fonction de ses lecteurs."""
+        luts = {}                                 # sortie de LUT4 -> (x, y, tranche, moitié)
+        for name, c in cells.items():
+            m = c["type"] == "LUT4" and re.match(r"^X(\d+)/Y(\d+)/SLICE([A-D])\.K([01])$", self.place.get(name) or "")
+            if m:
+                luts[c["connections"]["Z"][0]] = (int(m[1]), int(m[2]), m[3], m[4])
+        checks, claimed = [], {}
+
+        def claim(name, conn, ports, x, y, kind, letter):
+            sel, low, high = ports
+            bit = conn["Z"][0]
+            self.output(x, y, "F%s%s_SLICE" % (kind, letter), bit)
+            claimed[bit] = (x, y)
+            del self.defs[bit]
+
+            def check():
+                want = mux(*(self.logical(conn[p][0]) for p in (sel, low, high)))
+                if not same(self.wide_mux(x, y, kind, letter), want):
+                    raise Reject("%s : le multiplexeur du flux (X%d Y%d F%s%s) ne calcule pas la fonction attendue"
+                                 % (name, x, y, kind, letter))
+            checks.append(check)
+
+        for name, c in cells.items():
+            conn = c["connections"]
+            if c["type"] == "PFUMX" and conn["Z"][0] in self.defs:
+                low, high = luts.get(conn["BLUT"][0]), luts.get(conn["ALUT"][0])
+                if low and high and low[:3] == high[:3] and (low[3], high[3]) == ("0", "1"):
+                    claim(name, conn, ("C0", "BLUT", "ALUT"), low[0], low[1], "5", low[2])
+        # paire de fils portée par (FXA, FXB) -> tranche
+        where = {}
+        for x, y in [(t.x, t.y) for t in self.fab.dev.tiles if t.type == "PLC2"]:
+            for letter in SLICES:
+                pair = []
+                for side in "AB":
+                    wire = self.fab.wire(x, y, "FX%s%s_SLICE" % (side, letter))
+                    for _ in range(8):            # sans marquer les arcs : phys() le fera
+                        src = self.driver(wire)[0]
+                        if src is None or wire in self.outputs:
+                            break
+                        wire = src
+                    pair.append(wire)
+                where[tuple(pair)] = (x, y, letter)
+        wires = {e[1]: w for w, e in self.outputs.items() if e[0] == "v"}
+        todo = [(n, c["connections"]) for n, c in cells.items()
+                if c["type"] == "L6MUX21" and c["connections"]["Z"][0] in self.defs]
+        while todo:
+            left = []
+            for name, conn in todo:
+                d0, d1 = conn["D0"][0], conn["D1"][0]
+                spot = d0 in claimed and d1 in claimed and where.get((wires[d0], wires[d1]))
+                if not spot:
+                    left.append((name, conn))
+                    continue
+                x, y, letter = spot
+                claim(name, conn, ("SD", "D0", "D1"), x, y, "X", letter)
+                wires[conn["Z"][0]] = self.fab.wire(x, y, "FX%s_SLICE" % letter)
+            if len(left) == len(todo):
+                break
+            todo = left
+        return checks
 
     def bind_LUT4(self, name, c):
         x, y, s, k = self.site(name, r"SLICE([A-D])\.K([01])")
@@ -615,7 +763,7 @@ class Checker:
             else:
                 got = self.phys(x, y, "CE%d_SLICE" % s)
                 got = neg(got) if "INV" in cem else got
-            mode = par.get("CEMUX", "CE")
+            mode = par.get("CEMUX", "1")         # défaut du modèle Yosys
             if mode in ("0", "1"):
                 want = ONE if mode == "1" else ZERO
             else:
@@ -626,17 +774,20 @@ class Checker:
             # remise à zéro
             n = self.control(x, y, "MUXLSR%d" % s, "LSR")
             lsr = conn.get("LSR", ["0"])[0]
+            want = self.logical(lsr)
+            if par.get("LSRMUX") == "INV":
+                want = neg(want)
             if n is None:
-                if lsr != "0":
+                if lsr != "x" and not same(want, ZERO):
                     raise Reject(what + " : remise à zéro absente")
                 return
             got = self.phys(x, y, "LSR%d" % n)
             if "INV" in self.setting(x, y, "enum", "LSR%d.LSRMUX" % n):
                 got = neg(got)
-            want = self.logical(lsr)
-            if lsr != "x" and not same(got, neg(want) if par.get("LSRMUX") == "INV" else want):
+            if lsr != "x" and not same(got, want):
                 raise Reject(what + " : mauvaise remise à zéro")
-            self.expect(x, y, "LSR%d.SRMODE" % n, par["SRMODE"], what)
+            # défaut du modèle Yosys, qui omet le paramètre sur une bascule sans remise à zéro
+            self.expect(x, y, "LSR%d.SRMODE" % n, par.get("SRMODE", "LSR_OVER_CE"), what)
         return check
 
     def bind_TRELLIS_DPR16X4(self, name, c):
@@ -682,10 +833,13 @@ class Checker:
                 got = self.phys(x, y, "WCK%d_SLICE" % sl)
                 if "INV" in self.setting(x, y, "enum", "CLK1.CLKMUX"):
                     got = neg(got)
-                if not same(got, self.logical(conn["WCK"][0])):
+                want = self.logical(conn["WCK"][0])
+                if not same(got, neg(want) if par.get("WCKMUX", "").strip() == "INV" else want):
                     raise Reject(name + " : horloge d'écriture fausse")
                 got = self.phys(x, y, "WRE%d_SLICE" % sl)
                 if "INV" in self.setting(x, y, "enum", "LSR1.LSRMUX"):
+                    got = neg(got)
+                if par.get("WREMUX", "").strip() == "INV":
                     got = neg(got)
                 self.need(got, conn["WRE"][0], name + " WRE")
                 if self.setting(x, y, "enum", "SLICE%s.WREMUX" % side) not in (None, {"WRE"}):
@@ -708,6 +862,16 @@ class Checker:
                 return ONE if eff == {"1"} else ZERO
             got = self.phys(x, y, "J%s_EBR" % pin)
             return neg(got) if eff and "INV" in eff else got
+
+        def wanted(pin, unconnected="x"):
+            """Signal attendu après le multiplexeur, celui de la netlist compris (None : libre)."""
+            sel = par.get(pin + "MUX", pin).strip()
+            if sel in ("0", "1"):
+                return ONE if sel == "1" else ZERO
+            bit = conn.get(pin, [unconnected])[0]
+            if bit == "x":
+                return None
+            return neg(self.logical(bit)) if sel == "INV" else self.logical(bit)
 
         def check():
             self.expect(x, y, ebr + "MODE", "DP16KD", name, inside)
@@ -732,17 +896,25 @@ class Checker:
                     pin = "CS%s%d" % (side, i)
                     got = pinmux(pin)
                     got_sel.append(got if word[i] == "1" else neg(got))
-                    ref = self.logical(conn.get(pin, ["0"])[0])
+                    ref = wanted(pin, "0")
+                    if ref is None:
+                        ref = self.logical("x")       # indifférent : refusé par prudence
                     want_sel.append(ref if want[i] == "1" else neg(ref))
                 if not same(lut(0x80, got_sel), lut(0x80, want_sel)):
                     raise Reject("%s : sélection du bloc (CSDECODE_%s) fausse" % (name, side))
-            for port, bits in conn.items():
-                if not re.match(r"^(DO[AB]|CS[AB])\d+$", port):
-                    if port.startswith("CLK") and bits[0] in ("0", "1"):
-                        if support(pinmux(port), set()):          # horloge inutilisée : toute constante
-                            raise Reject("%s : horloge %s non constante" % (name, port))
-                        continue
-                    self.need(pinmux(port), bits[0], "%s broche %s" % (name, port))
+            # broches connectées, et celles que la netlist fixe par leur seul multiplexeur
+            used = set(conn) | {p for p in DP_MUXED if p + "MUX" in par}
+            for port in sorted(used):
+                if re.match(r"^(DO[AB]|CS[AB])\d+$", port):
+                    continue
+                want = wanted(port)
+                if want is None:
+                    continue
+                if port.startswith("CLK") and not support(want, set()):
+                    if support(pinmux(port), set()):          # horloge inutilisée : toute constante
+                        raise Reject("%s : horloge %s non constante" % (name, port))
+                elif not same(pinmux(port), want):
+                    raise Reject("%s broche %s : le flux ne réalise pas le signal attendu" % (name, port))
             eff = self.setting(x, y, "word", ebr + "WID", inside)
             wid = int(next(iter(eff)), 2)
             if wid in self.wids:
@@ -751,6 +923,8 @@ class Checker:
             data = self.ebr_data.get(wid)
             if data is None:
                 raise Reject("%s : aucun contenu initial écrit pour le bloc %d" % (name, wid))
+            if len(data) != 2048:
+                raise Reject("%s : bloc %d écrit en partie (%d mots sur 2048)" % (name, wid, len(data)))
             for i in range(64):
                 word = par.get("INITVAL_%02X" % i, "0" * 320)[::-1]
                 for j in range(16):
@@ -809,8 +983,7 @@ class Checker:
 
     def bind_ports(self, errors):
         for port, p in self.net["ports"].items():
-            for n, bit in enumerate(p["bits"]):
-                label = "%s[%d]" % (port, n) if len(p["bits"]) > 1 else port
+            for label, bit in zip(port_labels(port, p), p["bits"]):
                 pin = self.pins.get(label)
                 if pin is None:
                     errors.append("port %s sans broche dans les contraintes" % label)
@@ -847,6 +1020,16 @@ class Checker:
             for t, eff in found:
                 if want not in eff and eff != {self.fab.dev.tile_type(t.type).enums[key][0]}:
                     raise Reject("%s : type de broche %s, attendu %s" % (label, sorted(map(str, eff))[:3], want))
+            # ecppack écrit le type dans deux tuiles (configuration et multiplexage) : chacune doit
+            # porter tous ses bits, un décodage juste dans l'autre ne suffit pas
+            for t in inside:
+                ones, pull = self.pin_group(t, io, want)
+                lost = ones - self.fab.dev.tile_bits(t, self.fab.frames) - pull
+                if lost:
+                    raise Reject("%s : type de broche incomplet en %s, %s absent(s) de %s" %
+                                 (label, want, " ".join("F%dB%d" % p for p in sorted(lost)), t.name))
+            for t in inside:
+                self.pio.setdefault(t, []).append((io, want))
             # attributs électriques non décrits par les contraintes : seules ces valeurs sont admises
             for attr, admitted in PIO_ATTRS.items():
                 for t in inside:
@@ -855,11 +1038,29 @@ class Checker:
                     if eff is not None and eff != {default} and not eff & admitted:
                         raise Reject("%s : %s vaut %s" % (label, attr, sorted(map(str, eff))))
             if direction == "output":
+                self.bank_voltage(label, x, y, io, std)
                 self.need(self.phys(x, y, "PADDO%s_PIO" % io), bit, label)
                 src, _ = self.driver(self.fab.wire(x, y, "PADDT%s_PIO" % io))
                 if src is not None and self.phys(x, y, "PADDT%s_PIO" % io) != ZERO:
                     raise Reject("%s : broche de sortie avec commande de haute impédance" % label)
         return check
+
+    def bank_voltage(self, label, x, y, io, std):
+        """Banque d'une sortie : chaque tuile BANKREF de la banque doit porter la tension du standard
+        (le type de la broche ne distingue pas les normes). Pour une banque sans sortie, ecppack
+        n'écrit aucune tension : rien n'y est exigé."""
+        want = BANK_VCCIO.get(std)
+        if want is None:
+            raise Reject("%s : sortie en %s, tension de banque (BANK.VCCIO) non prise en charge" % (label, std))
+        bank = self.banks[y, x, io]
+        tiles = [t for t in self.fab.dev.tiles if re.match(r"BANKREF%dA?$" % bank, t.type)]
+        if not tiles:
+            raise Reject("%s : aucune tuile ne règle BANK.VCCIO de la banque %d" % (label, bank))
+        for t in tiles:
+            eff = (self.fab.decoded.get(t) or self.fab.empty[t.type]).enums["BANK.VCCIO"][0]
+            if want not in eff:
+                raise Reject("%s : banque %d, BANK.VCCIO vaut %s dans %s, attendu %s" %
+                             (label, bank, sorted(eff), t.name, want))
 
     # -------- clôture
     def inert(self, t, kind, name, val):
@@ -877,11 +1078,44 @@ class Checker:
             return kind == "arc" and re.match(r"^F[0-7]$", name) is not None
         if kind == "enum" and name == "BANK.VCCIO":
             # tension de banque : seule celle qu'exigent les contraintes (tout en 3,3 V) est admise
-            return val == "3V3" and all(v.endswith("33") for v in self.iotypes.values())
+            return val == "3V3" and all(BANK_VCCIO.get(v) == "3V3" for v in self.iotypes.values())
         if kind == "enum" and name.startswith("CIB.J") and val == "0":
             return True                      # attache d'une entrée de bloc que rien ne lit
         # diffusion d'une horloge globale vers un quadrant sans consommateur
         return kind == "arc" and re.match(r"^G_(UL|UR|LL|LR)PCLK\d+$", name) is not None and val.startswith("G_VPF")
+
+    def second_name(self, t, d, name, ones):
+        """PDPW16KD.DATA_WIDTH_R décrit les mêmes bits que DP16KD.DATA_WIDTH_B : il est expliqué
+        si ses bits à 1 sont tous parmi ceux de ce réglage, lu et comparé à la netlist. Le bit qui
+        sélectionne le mode PDPW16KD n'en fait pas partie."""
+        m = re.match(r"^(EBR[0-3]\.)PDPW16KD\.DATA_WIDTH_R$", name)
+        if not m:
+            return False
+        other = m[1] + "DP16KD.DATA_WIDTH_B"
+        return (t.name, "enum", other) in self.used and ones <= d.enums[other][1]
+
+    def pin_group(self, t, io, want):
+        """Bits à 1 du type want de la broche dans cette tuile, et ceux d'entre eux que l'option
+        PULLMODE lue dans la tuile veut à 0 (bit partagé par BASE_TYPE et PULLMODE dans la base)."""
+        enums = self.fab.dev.tile_type(t.type).enums
+        group = dict(enums.get("PIO%s.BASE_TYPE" % io, (None, ()))[1]).get(want, ())
+        ones = {(f, b) for f, b, inv in group if not inv}
+        read = self.fab.decoded[t].enums.get("PIO%s.PULLMODE" % io, ((), ()))[0] if t in self.fab.decoded else ()
+        pull = {(f, b) for option, g in enums.get("PIO%s.PULLMODE" % io, (None, ()))[1]
+                if option in read for f, b, inv in g if inv}
+        return ones, ones & pull
+
+    def pin_bit(self, t, bit):
+        """Bit du type d'une broche vérifiée que le décodeur ne rattache plus à BASE_TYPE : la base
+        partage un bit entre BASE_TYPE et PULLMODE, et ecppack l'écrit selon PULLMODE. Le bit n'est
+        expliqué que si tous les autres bits à 1 du type attendu sont là, hors ceux que PULLMODE
+        veut à 0."""
+        bits = self.fab.dev.tile_bits(t, self.fab.frames)
+        for io, want in self.pio.get(t, ()):
+            ones, pull = self.pin_group(t, io, want)
+            if bit in ones and ones - bits <= pull:
+                return True
+        return False
 
     def unexplained(self):
         """Réglages du flux qui n'ont servi à rien, ni inertes, ni du gabarit de base."""
@@ -902,7 +1136,7 @@ class Checker:
                     default = self.fab.dev.tile_type(t.type)
                     default = (default.enums if kind == "enum" else default.words)[name][0]
                     if kind == "enum":
-                        if default in val:
+                        if default in val or self.second_name(t, d, name, ones):
                             continue
                         val = "|".join(sorted(val))
                     items.append((kind, name, val))
@@ -912,6 +1146,8 @@ class Checker:
                 else:
                     yield from self.allowed((t.name, kind, name, val))
             for f, b in sorted(d.unknown):
+                if self.pin_bit(t, (f, b)):
+                    continue
                 yield from self.allowed((t.name, "unknown", "F%dB%d" % (f, b), "1"))
         for f, v in enumerate(self.fab.frames):
             stray = v & ~self.fab.covered[f]
@@ -929,14 +1165,54 @@ class Checker:
 BASE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "base_um5g85f.txt")
 
 
-def read_lpf(path):
+def port_labels(name, port):
+    """Noms des bits d'un port comme nextpnr 0.6 (frontend_base.h, get_bit_name) : indices du
+    Verilog, donc `offset` et `upto` de la netlist."""
+    n, offset = len(port["bits"]), port.get("offset", 0)
+    if n == 1 and offset == 0:
+        return [name]
+    return ["%s[%d]" % (name, offset + (n - 1 - i if port.get("upto") else i)) for i in range(n)]
+
+
+def read_lpf(path, ports, cells=()):
+    """Broches et types de broche du .lpf, découpé comme le fait nextpnr 0.6 (ecp5/lpf.cc) :
+    commentaires retirés ligne par ligne, lignes recollées, instructions closes par « ; ».
+    `ports` : noms des bits de port du design ; comme nextpnr, un port absent est ignoré et
+    LOCATE « x[0] » vaut « x » quand « x[0] » n'est ni un port ni une cellule.
+    Ce qui n'est pas reconnu est refusé : une contrainte lue de travers ne serait pas contrôlée."""
     pins, types = {}, {}
-    with open(path) as f:
-        text = f.read()
-    for m in re.finditer(r'LOCATE\s+COMP\s+"([^"]+)"\s+SITE\s+"([^"]+)"', text):
-        pins[m[1]] = m[2]
-    for m in re.finditer(r'IOBUF\s+PORT\s+"([^"]+)"[^;]*?IO_TYPE=(\w+)', text):
-        types[m[1]] = m[2]
+    with open(path, encoding="utf-8", errors="surrogateescape", newline="") as f:
+        text = "".join(line.split("#")[0].split("//")[0] for line in f.read().split("\n"))
+    *commands, rest = text.split(";")
+    if rest.strip(" \t\r\v\f"):
+        raise Reject("contraintes : fin de fichier sans « ; » : %s" % rest.strip()[:60])
+    for command in commands:
+        words = re.findall(r"[^ \t\r\v\f]+", command)
+        bad = Reject("contraintes : instruction non reconnue : %s" % " ".join(words)[:80])
+
+        def unquote(word):
+            m = re.fullmatch(r'"([^"]+)"|([^"]+)', word)
+            if not m:
+                raise bad
+            return m[1] or m[2]
+
+        if not words or words[0] in ("FREQUENCY", "BLOCK", "SYSCONFIG"):
+            continue                        # sans effet sur les broches
+        if words[0] == "LOCATE" and len(words) == 5 and (words[1], words[3]) == ("COMP", "SITE"):
+            name = unquote(words[2])
+            if name not in ports and name not in cells and name.endswith("[0]"):
+                name = name[:-3]
+            pins[name] = unquote(words[4])
+        elif words[0] == "IOBUF" and len(words) >= 3 and words[1] == "PORT":
+            port = unquote(words[2])
+            for setting in words[3:] if port in ports else ():
+                key, eq, value = setting.partition("=")
+                if key == "IO_TYPE" and value:
+                    types[port] = value
+                elif not eq or value not in PIO_ATTRS.get(key, ()):
+                    raise bad               # autre attribut : seule la valeur admise du flux
+        else:
+            raise bad
     return pins, types
 
 
@@ -950,7 +1226,8 @@ def load(args):
         placed = json.load(f)["modules"]
     placed = placed.get(args.top) or placed["top"]
     placement = {n: c.get("attributes", {}).get("NEXTPNR_BEL") for n, c in placed["cells"].items()}
-    pins, types = read_lpf(args.lpf)
+    ports = {label for name, p in top["ports"].items() for label in port_labels(name, p)}
+    pins, types = read_lpf(args.lpf, ports, top["cells"])
     with open("%s/LFE5UM5G-85F/iodb.json" % dev.root) as f:
         iodb = json.load(f)
     fabric = Fabric(dev, bs.frames)
@@ -996,7 +1273,7 @@ def main():
     if args.dump_unexplained:
         for e in errors:
             print(e.replace("réglage non justifié : ", ""))
-        return 0
+        return 1 if errors else 0
     for e in errors[:15]:
         print("REFUS", e)
     kinds = {}

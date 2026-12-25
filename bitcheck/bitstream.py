@@ -2,6 +2,9 @@
 
 Format des commandes d'après la description publique du projet Trellis (ISC) ;
 code réécrit. Tout ce qui n'est pas reconnu provoque un refus.
+
+VERIFY_ID est exigé avant toute écriture, et chaque écriture (dictionnaire, trames,
+mémoires EBR) doit être couverte par un CRC contrôlé avant RESET_CRC et avant DONE.
 """
 
 PREAMBLE = bytes((0xFF, 0xFF, 0xBD, 0xB3))
@@ -27,6 +30,7 @@ _CRC = _crc_table()
 class _Reader:
     def __init__(self, data, pos):
         self.data, self.pos, self.crc = data, pos, 0
+        self.pending = False              # une écriture attend encore son CRC
 
     def take(self, n):
         if self.pos + n > len(self.data):
@@ -63,6 +67,7 @@ class _Reader:
         if got != crc:
             raise BitstreamError("CRC faux à l'octet %d" % (self.pos - 2))
         self.reset_crc()
+        self.pending = False
 
 
 class _BitReader:
@@ -114,6 +119,16 @@ class Bitstream:
         dico = None
         ebr_addr = None
         next_frame = 0
+
+        def writes():
+            if self.idcode is None:
+                raise BitstreamError("écriture avant VERIFY_ID")
+            rd.pending = True
+
+        def covered():
+            if rd.pending:
+                raise BitstreamError("écriture non couverte par un CRC")
+
         while rd.pos < len(data):
             cmd = rd.command()
             if cmd == 0xFF:
@@ -122,6 +137,7 @@ class Bitstream:
                 raise BitstreamError("commande 0x%02x après DONE" % cmd)
             if cmd == 0x3B:                                   # RESET_CRC
                 rd.take(3)
+                covered()
                 rd.reset_crc()
             elif cmd == 0xE2:                                 # VERIFY_ID
                 rd.take(3)
@@ -138,6 +154,7 @@ class Bitstream:
                 flags = rd.byte()
                 rd.take(2)
                 raw = rd.take(8)
+                writes()
                 dico = raw[::-1]
                 if flags & 0x80:
                     rd.check_crc()
@@ -159,6 +176,7 @@ class Bitstream:
                             raise BitstreamError("bourrage de trame non nul")
                         raw = raw[-nbytes:]
                     # les trames arrivent de la dernière à la première, octets inversés
+                    writes()
                     self.frames[num_frames - 1 - next_frame] = int.from_bytes(raw, "big")
                     next_frame += 1
                     if crc_each and not crc_end:
@@ -179,6 +197,7 @@ class Bitstream:
                 mem = self.ebr.setdefault(wid, {})
                 for _ in range(count):
                     group = int.from_bytes(rd.take(9), "big")
+                    writes()
                     for k in range(8):
                         if addr >= 2048 or addr in mem:
                             raise BitstreamError("adresse EBR hors bornes ou réécrite")
@@ -195,6 +214,7 @@ class Bitstream:
                     rd.check_crc()
             elif cmd == 0x5E:                                 # DONE
                 rd.take(3)
+                covered()
                 self.done = True
             else:
                 raise BitstreamError("commande inconnue 0x%02x à l'octet %d" % (cmd, rd.pos - 1))
