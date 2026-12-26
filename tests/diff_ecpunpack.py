@@ -4,6 +4,7 @@
 Usage : diff_ecpunpack.py flux.bit sortie_ecpunpack.config
 """
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -44,7 +45,10 @@ def ours(dev, bs, other):
             if ones and not hits:
                 items.add((tile.name, "arc:", sink, "|".join(srcs)))
         for name, (val, ones) in dec.words.items():
-            key = (tile.name, "word:", name, val[::-1])
+            default, groups = tt.words[name]
+            # mot réparti : pour un bit absent de cette tuile, ecpunpack écrit la valeur par défaut
+            full = "".join(v if g else d for v, g, d in zip(val, groups, default[::-1]))
+            key = (tile.name, "word:", name, full[::-1])
             if key in other:
                 agreed.add(key)
             elif ones:
@@ -61,12 +65,18 @@ def ours(dev, bs, other):
     return items, agreed
 
 
+def admitted(item):
+    """Écart connu : ecpunpack écrit « EBRn.MODE _NONE_ » (valeur de repli) sur la tuile voisine
+    d'une BRAM."""
+    return item[1] == "enum:" and re.match(r"EBR\d\.MODE$", item[2]) and item[3] == "_NONE_"
+
+
 def main():
     dev = Device()
     bs = Bitstream(sys.argv[1], dev.num_frames, dev.bits_per_frame, dev.idcode)
     a, ebr = theirs(sys.argv[2])
     extra, agreed = ours(dev, bs, a)
-    only_a, only_b = sorted(a - agreed), sorted(extra)
+    only_a, only_b = sorted(x for x in a - agreed if not admitted(x)), sorted(extra)
     print("réglages ecpunpack : %d, confirmés par bitcheck : %d" % (len(a), len(agreed)))
     print("seulement ecpunpack : %d, seulement bitcheck : %d" % (len(only_a), len(only_b)))
     for x in only_a[:12]:

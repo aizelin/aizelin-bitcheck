@@ -2,7 +2,7 @@
 """Test par mutation : inverse un bit de la mémoire de configuration et relance la vérification.
 
 Les bits sont inversés après lecture du flux (équivalent à un flux au CRC recalculé).
-Usage : mutate.py <arguments de bitcheck> [--count N] [--seed S]
+Usage : mutate.py <arguments de bitcheck> [--count N] [--seed S] [--detail]
 """
 import collections
 import os
@@ -18,6 +18,7 @@ def main():
     ap = C.parser()
     ap.add_argument("--count", type=int, default=300)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--detail", action="store_true", help="une ligne par mutant accepté")
     args = ap.parse_args()
     ck, bs = C.load(args)
     if C.verify(ck):
@@ -53,20 +54,23 @@ def main():
             return "case de table de LUT inatteignable (entrée constante)"
         return "réglage lu, variante sans effet : %s %s %s" % (t.type, kind, name)
 
-    def added(f, b):
-        """Quel réglage un bit mis à 1 crée-t-il (pour les mutants acceptés) ?"""
+    def added(f, b, read):
+        """Quel réglage un bit mis à 1 crée-t-il ? read : réglages lus en vérifiant ce mutant."""
         fab.frames[f] ^= 1 << b
-        out = []
+        out, seen = [], False
         for t in tiles_of(f, b):
             fab.redecode(t)
             d, pos = fab.decoded[t], (f - t.start_frame, b - t.start_bit)
-            out += ["arc " + sink for sink, _s, ones in d.arcs if pos in ones]
-            out += [n for tab in (d.enums, d.words) for n, v in tab.items() if pos in v[1]]
+            held = [("arc", sink) for sink, _s, ones in d.arcs if pos in ones]
+            held += [(k, n) for k, tab in (("enum", d.enums), ("word", d.words))
+                     for n, v in tab.items() if pos in v[1]]
+            out += ["arc " + n if k == "arc" else n for k, n in held]
+            seen |= any((t.name, k, n) in read for k, n in held)
         fab.frames[f] ^= 1 << b
         for t in tiles_of(f, b):
             fab.redecode(t)
         kind = re.sub(r"\d+", "#", re.sub(r"SLICE[A-D]", "SLICEx", out[0])) if out else "bit sans réglage"
-        return "réglage créé mais sans consommateur : " + kind
+        return ("réglage lu, sans effet sur la fonction : " if seen else "réglage créé mais jamais lu : ") + kind
 
     def trial(flips):
         for f, b in flips:
@@ -111,25 +115,41 @@ def main():
                 clear.append((f, b))
         campaigns += (("tuile DSP, bit à 1 mis à 0", rng.sample(set_bits, min(args.count, len(set_bits)))),
                       ("tuile DSP, bit à 0 mis à 1", clear))
+    # attache constante sur un fil routé vers une entrée de bloc : aucun mutant admis
+    ties = []
+    for t in dev.tiles:
+        for name, (_d, options) in dev.tile_type(t.type).enums.items():
+            wire = fab.wire(t.x, t.y, name[4:-3]) if name.startswith("CIB.J") else None
+            if wire in ck.drivers and ck.drivers[wire][1] in used:
+                ties += [(t.start_frame + g[0][0], t.start_bit + g[0][1]) for o, g in options
+                         if o in ("0", "1") and len(g) == 1 and not g[0][2]]
+    ties = sorted({(f, b) for f, b in ties if not fab.frames[f] >> b & 1})
+    if ties:
+        campaigns += (("attache d'une entrée routée", rng.sample(ties, min(args.count, len(ties)))),)
+    status = 0
     for label, bits in campaigns:
         missed, why = collections.Counter(), collections.Counter()
         for f, b in bits:
             if not trial([(f, b)]):
-                if fab.frames[f] >> b & 1:
-                    why[reason(f, b)] += 1
-                else:
-                    why[added(f, b)] += 1
+                text = reason(f, b) if fab.frames[f] >> b & 1 else added(f, b, set(ck.used))
+                why[text] += 1
+                if args.detail:
+                    for t in tiles_of(f, b) or [None]:
+                        print("    F%d B%d %s F%dB%d %s" % (f, b, t.name if t else "hors tuile", f - t.start_frame if t else 0,
+                                                            b - t.start_bit if t else 0, text))
                 for t in tiles_of(f, b)[:1]:
                     missed[t.type] += 1
                 if not tiles_of(f, b):
                     missed["hors tuile"] += 1
         n = sum(missed.values())
+        if label.startswith(("tuile DSP", "attache")) and n:      # propriétés exactes : aucun mutant admis
+            status = 1
         print("%-32s : %4d/%4d détectés (%.1f %%) ; acceptés par type de tuile : %s"
               % (label, len(bits) - n, len(bits), 100.0 * (len(bits) - n) / len(bits),
                  dict(missed.most_common(5))))
         for text, count in why.most_common(8):
             print("      %4d  %s" % (count, text))
-    # contenu des mémoires
+    # contenu des mémoires : propriété exacte, tout bit changé doit être refusé
     if ck.ebr_data:
         total = hit = 0
         for _ in range(args.count):
@@ -141,7 +161,10 @@ def main():
             hit += bool(C.verify(ck))
             ck.ebr_data[wid][addr] = old
         print("%-32s : %4d/%4d détectés" % ("bit de contenu EBR", hit, total))
+        if hit != total:
+            status = 1
+    return status
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
